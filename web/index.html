@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic Distribution Optimiser</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --ink:#17202a; --muted:#5d6b7a; --line:#dde2e8; --accent:#2456d6; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:1100px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { margin:0; font-size:24px; } h2 { font-size:16px; margin:0 0 10px; }
+  p { color:var(--muted); margin:4px 0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  form { display:flex; flex-wrap:wrap; gap:20px; align-items:end; }
+  label { display:flex; flex-direction:column; font-size:13px; color:var(--muted); gap:4px; }
+  label.check { flex-direction:row; align-items:center; }
+  input[type=number] { width:90px; padding:6px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:9px 18px; font:inherit; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .maps { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
+  .maps .card { margin:0 0 16px; } svg { width:100%; height:auto; display:block; }
+  select { font:inherit; padding:4px; margin-bottom:8px; max-width:100%; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+  th,td { text-align:right; padding:7px 6px; border-bottom:1px solid var(--line); }
+  td { white-space:nowrap; }
+  th:first-child,td:first-child { text-align:left; }
+  th { font-size:12px; color:var(--muted); }
+  td.best { font-weight:700; color:var(--accent); }
+  .legend { display:flex; flex-wrap:wrap; gap:14px; font-size:13px; color:var(--muted); }
+  .legend i { display:inline-block; width:18px; height:5px; margin-right:5px; vertical-align:middle; }
+  #status { color:var(--muted); font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Collective Traffic Distribution Optimiser</h1>
+  <p>Quantum-inspired route assignment on a simulated city. All traffic data here is synthetic.</p>
+
+  <div class="card">
+    <form id="form">
+      <label>Vehicles per hour: <span id="vOut">3500</span>
+        <input type="range" name="vehicles" min="500" max="7000" step="250" value="3500"></label>
+      <label>Drivers following advice: <span id="cOut">100%</span>
+        <input type="range" name="compliance" min="0" max="1" step="0.05" value="1"></label>
+      <label>Scenario seed <input type="number" name="seed" min="0" max="1000000" value="1"></label>
+      <label class="check"><input type="checkbox" name="closure"> Close a central main road</label>
+      <button id="run">Run simulation</button>
+      <span id="status" role="status"></span>
+    </form>
+  </div>
+
+  <div class="card scroll"><h2>Results</h2><table id="table"></table></div>
+
+  <div class="maps">
+    <div class="card"><select id="left" aria-label="Left map strategy"></select><svg id="leftMap"></svg></div>
+    <div class="card"><select id="right" aria-label="Right map strategy"></select><svg id="rightMap"></svg></div>
+  </div>
+  <div class="card legend">
+    <span><i style="background:#cfd6de"></i>unused</span>
+    <span><i style="background:#2e9d5b"></i>below 60% of capacity</span>
+    <span><i style="background:#e3a008"></i>60–100%</span>
+    <span><i style="background:#d64533"></i>over capacity</span>
+    <span><i style="background:#7a1020"></i>over 150%</span>
+    <span>Thick = main road, medium = secondary, thin = residential. Hover a road for numbers. Each side of a road is one direction.</span>
+  </div>
+
+  <div class="card"><h2>Optimiser convergence (lower cost is better)</h2><svg id="chart" viewBox="0 0 900 220"></svg></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const NS = "http://www.w3.org/2000/svg";
+const form = $("form");
+let data = null;
+
+function el(parent, tag, attrs, text) {
+  const node = document.createElementNS(NS, tag);
+  for (const k in attrs) node.setAttribute(k, attrs[k]);
+  if (text !== undefined) node.textContent = text;
+  return parent.appendChild(node);
+}
+
+function colour(ratio) {
+  if (ratio === 0) return "#cfd6de";
+  if (ratio <= 0.6) return "#2e9d5b";
+  if (ratio <= 1) return "#e3a008";
+  return ratio <= 1.5 ? "#d64533" : "#7a1020";
+}
+
+function drawMap(svg, key) {
+  svg.replaceChildren();
+  const size = Math.max(...data.nodes.map(n => n[0]));
+  svg.setAttribute("viewBox", `-0.3 -0.3 ${size + 0.6} ${size + 0.6}`);
+  const widths = { main: 0.085, secondary: 0.06, residential: 0.035 };
+  data.roads.forEach((road, i) => {
+    const [x1, y1] = data.nodes[road.start], [x2, y2] = data.nodes[road.end];
+    const width = widths[road.kind], len = Math.hypot(x2 - x1, y2 - y1);
+    // offset each direction to its own side of the street
+    const ox = -(y2 - y1) / len * width * 0.55, oy = (x2 - x1) / len * width * 0.55;
+    const volume = data.results[key].volumes[i], ratio = volume / road.capacity;
+    const line = el(svg, "line", { x1: x1 + ox, y1: y1 + oy, x2: x2 + ox, y2: y2 + oy,
+      stroke: colour(ratio), "stroke-width": width });
+    el(line, "title", {}, `${road.kind} road: ${volume} of ${road.capacity} vehicles/h (${Math.round(ratio * 100)}%)`);
+  });
+  data.nodes.forEach(([x, y]) => el(svg, "circle", { cx: x, cy: y, r: 0.06, fill: "#17202a" }));
+}
+
+const COLUMNS = [
+  ["avg_travel_time_min", "Avg travel time (min)", 2, "low"],
+  ["congested_roads", "Roads over capacity", 0, "low"],
+  ["residential_overloaded", "Residential over capacity", 0, "low"],
+  ["max_load_ratio", "Worst road load (×)", 2, "low"],
+  ["load_balance_index", "Load balance (0–1)", 2, "high"],
+  ["extra_distance_pct", "Extra distance (%)", 1, "low"],
+];
+
+function drawTable() {
+  const table = $("table");
+  table.replaceChildren();
+  const results = Object.values(data.results);
+  const head = table.insertRow();
+  ["Strategy", ...COLUMNS.map(c => c[1]), "Compute (s)"].forEach(t =>
+    head.appendChild(Object.assign(document.createElement("th"), { textContent: t })));
+  results.forEach(result => {
+    const row = table.insertRow();
+    row.insertCell().textContent = result.name;
+    COLUMNS.forEach(([key, , digits, better]) => {
+      const values = results.map(r => r.metrics[key].toFixed(digits));
+      const best = (better === "low" ? Math.min : Math.max)(...values.map(Number)).toFixed(digits);
+      const cell = row.insertCell();
+      cell.textContent = result.metrics[key].toFixed(digits);
+      if (cell.textContent === best) cell.className = "best";
+    });
+    row.insertCell().textContent = result.runtime_s.toFixed(2);
+  });
+}
+
+function drawChart() {
+  const svg = $("chart");
+  svg.replaceChildren();
+  const history = data.results.quantum_inspired.history;
+  const greedy = data.results.greedy.cost;
+  const low = Math.min(greedy, ...history), high = Math.max(greedy, ...history);
+  const span = high - low || 1;
+  const x = i => 70 + i / (history.length - 1) * 815, y = v => 180 - (v - low) / span * 160;
+  el(svg, "path", { d: "M70 10V180H885", fill: "none", stroke: "#dde2e8" });
+  el(svg, "line", { x1: 70, x2: 885, y1: y(greedy), y2: y(greedy), stroke: "#e3a008", "stroke-dasharray": "6 4" });
+  el(svg, "polyline", { points: history.map((v, i) => `${x(i)},${y(v)}`).join(" "), fill: "none", stroke: "#2456d6", "stroke-width": 2.5 });
+  const text = (tx, ty, s, extra) => el(svg, "text", { x: tx, y: ty, "font-size": 12, fill: "#5d6b7a", ...extra }, s);
+  text(64, 24, Math.round(high).toLocaleString(), { "text-anchor": "end" });
+  text(64, 180, Math.round(low).toLocaleString(), { "text-anchor": "end" });
+  text(70, 198, "generation 1");
+  text(885, 198, `generation ${history.length - 1}`, { "text-anchor": "end" });
+  text(70, 216, "Blue: quantum-inspired optimiser   Dashed: greedy baseline");
+}
+
+function render() {
+  drawTable();
+  drawMap($("leftMap"), $("left").value);
+  drawMap($("rightMap"), $("right").value);
+  drawChart();
+}
+
+async function run() {
+  $("run").disabled = true;
+  $("status").textContent = "Optimising…";
+  const params = new URLSearchParams(new FormData(form));
+  params.set("closure", form.closure.checked ? 1 : 0);
+  try {
+    const response = await fetch("/api/simulate?" + params);
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error);
+    data = body;
+    for (const [id, fallback] of [["left", "navigation_app"], ["right", "quantum_inspired"]]) {
+      const select = $(id), chosen = select.value || fallback;
+      select.replaceChildren(...Object.entries(data.results).map(([k, r]) => new Option(r.name, k)));
+      select.value = chosen;
+    }
+    render();
+    $("status").textContent = "Done.";
+  } catch (error) {
+    $("status").textContent = "Failed: " + error.message;
+  } finally {
+    $("run").disabled = false;
+  }
+}
+
+form.addEventListener("submit", e => { e.preventDefault(); run(); });
+form.vehicles.addEventListener("input", () => $("vOut").textContent = form.vehicles.value);
+form.compliance.addEventListener("input", () => $("cOut").textContent = Math.round(form.compliance.value * 100) + "%");
+$("left").addEventListener("change", render);
+$("right").addEventListener("change", render);
+run();
+</script>
+</body>
+</html>
